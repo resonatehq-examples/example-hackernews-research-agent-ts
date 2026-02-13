@@ -1,0 +1,43 @@
+{
+  "name": "hackernews-agent-resonate",
+  "version": "1.0.0",
+  "description": "Production-ready Hacker News research agent using Resonate - cleaner and simpler than DBOS",
+  "main": "dist/index.js",
+  "bin": {
+    "hn-agent": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "worker": "npm run build && node dist/index.js",
+    "dev": "tsx src/index.ts",
+    "scan": "resonate invoke scan-$(date +%s) --func scanKeyword --arg \"resonate\"",
+    "monitor": "resonate invoke monitor-$(date +%s) --func monitorHackerNews",
+    "clean": "rm -rf dist",
+    "db:setup": "psql -c 'CREATE DATABASE hackernews_agent;' || true"
+  },
+  "keywords": [
+    "hacker-news",
+    "resonate",
+    "durable-execution",
+    "ai-agent",
+    "research",
+    "monitoring"
+  ],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "@resonatehq/sdk": "^0.9.6",
+    "dotenv": "^17.2.4",
+    "openai": "^4.67.1",
+    "pg": "^8.11.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.5.1",
+    "@types/pg": "^8.10.9",
+    "tsx": "^4.7.0",
+    "typescript": "^5.5.4"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
