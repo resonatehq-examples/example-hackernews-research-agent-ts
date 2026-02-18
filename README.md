@@ -1,26 +1,21 @@
-# Hacker News Research Agent (Resonate)
+# Hacker News Research Agent (TypeScript + Resonate)
 
-A production-ready, durable Hacker News monitoring agent built with [Resonate](https://www.resonatehq.io/). Automatically discovers and analyzes interesting content based on your keywords.
+A durable Hacker News monitoring agent built with [Resonate](https://resonatehq.io) and TypeScript. Continuously scans for content matching your keywords, uses AI to evaluate relevance, and never processes the same story twice — even across restarts.
 
-## Why This Matters
+## The distributed systems problem this solves
 
-This is a **cleaner, simpler alternative to DBOS's implementation** of the same concept. Compare for yourself:
+Scanning an external API, calling an AI model for each result, and writing to a database are all steps that can fail independently. In a naive implementation, a crash mid-scan means you lose track of where you were: you might re-analyze stories, skip stories, or send duplicate notifications.
 
-- **Less boilerplate**: 3 files vs. 6 files
-- **Cleaner code**: Natural async/await with `yield*` for durability
-- **No decorators**: Just TypeScript generator functions
-- **Same durability**: Full fault tolerance and resume capability
-- **More features**: Built-in scheduling, deduplication, and monitoring
+Resonate turns the entire scan into a **durable workflow**. Every step is checkpointed — the HN fetch, each deduplication check, each AI analysis, each database write. If the process crashes, it resumes from the last successful checkpoint rather than starting over.
 
 ## Features
 
-✅ **Durable execution** - Survives crashes and restarts
-✅ **Smart deduplication** - Never analyzes the same story twice
-✅ **AI-powered analysis** - GPT-4 determines what's actually interesting
-✅ **Scheduled monitoring** - Runs automatically at configurable intervals
-✅ **Multi-keyword support** - Track multiple topics simultaneously
-✅ **Slack notifications** - Get notified when interesting content is found
-✅ **One-shot mode** - Run a single scan instead of continuous monitoring
+- **Durable execution** — survives crashes and restarts, resumes mid-scan
+- **Deduplication** — stories are tracked in PostgreSQL; never analyzed twice
+- **Durable sleep** — the interval between scans is a checkpoint, not a `setTimeout`; a restart during a sleep period resumes the sleep rather than triggering an immediate scan
+- **AI-powered analysis** — GPT-4o-mini evaluates relevance and summarizes findings
+- **Multi-keyword support** — monitor multiple topics in a single agent
+- **Slack notifications** — optional webhook for interesting findings
 
 ## Quick Start
 
@@ -28,6 +23,7 @@ This is a **cleaner, simpler alternative to DBOS's implementation** of the same 
 
 - Node.js 18+
 - PostgreSQL running locally or remotely
+- Resonate Server running locally (`resonate serve`)
 - OpenAI API key
 
 ### 2. Install
@@ -39,11 +35,7 @@ npm install
 ### 3. Setup Database
 
 ```bash
-# Create database
 createdb hackernews_agent
-
-# Or using the helper script
-npm run db:setup
 ```
 
 ### 4. Configure
@@ -53,241 +45,90 @@ cp .env.example .env
 # Edit .env with your settings
 ```
 
-**Required variables:**
-- `OPENAI_API_KEY` - Your OpenAI API key
-- `DATABASE_URL` - PostgreSQL connection string
+**Required:**
+- `OPENAI_API_KEY` — your OpenAI API key
+- `DATABASE_URL` — PostgreSQL connection string
 
-**Optional variables:**
-- `HN_KEYWORDS` - Comma-separated keywords to monitor (default: "AI")
-- `SLACK_WEBHOOK` - Slack webhook URL for notifications
-- `SCAN_INTERVAL_MS` - How often to scan in milliseconds (default: 1 hour)
-- `RELEVANCE_THRESHOLD` - Minimum score (1-10) to notify (default: 7)
+**Optional:**
+- `HN_KEYWORDS` — comma-separated topics to monitor (default: `AI`)
+- `SLACK_WEBHOOK` — Slack incoming webhook URL
+- `SCAN_INTERVAL_MS` — milliseconds between scan rounds (default: `3600000`)
+- `RELEVANCE_THRESHOLD` — minimum AI score (1–10) to count as interesting (default: `7`)
 
-### 5. Run
+### 5. Start Resonate Server
 
-**Continuous monitoring mode** (runs forever, scanning at intervals):
 ```bash
-npm start
+resonate serve
 ```
 
-**Single scan mode** (run once and exit):
+### 6. Run the agent worker
+
 ```bash
-npm run once
+npm run worker
+```
+
+The worker registers its functions with Resonate and waits for invocations.
+
+### 7. Invoke a scan
+
+In a separate terminal, trigger a one-time scan:
+
+```bash
+resonate invoke scan-1 --func scanKeyword --arg "distributed systems"
+```
+
+Or start the continuous monitoring loop:
+
+```bash
+resonate invoke monitor-1 --func monitorHackerNews
 ```
 
 ## How It Works
 
-### Architecture
-
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                      Resonate Runtime                        │
-│  ┌──────────────────────────────────────────────────────┐   │
-│  │  monitorHackerNews() - Main durable workflow         │   │
-│  │                                                       │   │
-│  │  Loop:                                                │   │
-│  │    → scanKeyword() for each keyword                   │   │
-│  │         → searchHackerNews()                          │   │
-│  │         → hasProcessedStory() (check DB)              │   │
-│  │         → analyzeStory() (AI analysis)                │   │
-│  │         → markStoryProcessed() (update DB)            │   │
-│  │         → notifyFindings() (console/Slack)            │   │
-│  │    → sleep(scanIntervalMs)                            │   │
-│  │                                                       │   │
-│  └──────────────────────────────────────────────────────┘   │
-└─────────────────────────────────────────────────────────────┘
-          ↓                                    ↓
-    PostgreSQL                             OpenAI API
-  (deduplication)                       (content analysis)
+monitorHackerNews()        ← durable loop, sleeps between rounds
+  └─ scanKeyword()         ← one durable scan per keyword
+       ├─ searchHackerNews()      ← fetch stories from HN Algolia API  (checkpoint)
+       ├─ hasProcessedStory() × N ← dedup check per story              (checkpoint)
+       ├─ analyzeStory() × N      ← AI relevance scoring               (checkpoint)
+       ├─ markStoryProcessed() × N← write to PostgreSQL                (checkpoint)
+       └─ notifyFindings()        ← console + optional Slack           (checkpoint)
 ```
 
-### Durability
-
-Every operation marked with `yield* ctx.run()` is durable:
-- If the process crashes, Resonate resumes from the last successful operation
-- No duplicate API calls (important for OpenAI costs!)
-- No re-processing of already-analyzed stories
-
-### Deduplication
-
-Stories are tracked in PostgreSQL:
-```sql
-CREATE TABLE processed_stories (
-  story_id VARCHAR(255) PRIMARY KEY,
-  title TEXT NOT NULL,
-  url TEXT,
-  processed_at TIMESTAMP DEFAULT NOW(),
-  relevance_score INTEGER,
-  was_interesting BOOLEAN
-);
-```
-
-Once a story is processed, it's never analyzed again.
+Each arrow is a `yield ctx.run()` call — a durable checkpoint. The workflow can be interrupted at any point and will resume from the last completed step.
 
 ## Code Structure
 
 ```
 src/
-├── index.ts      # Entry point, configuration, CLI
-├── agent.ts      # Core workflows and business logic (200 LOC)
-└── types.ts      # Type definitions
+├── index.ts    # Entry point, configuration, function registration
+├── agent.ts    # All workflow and step function logic
+└── types.ts    # Type definitions
 ```
-
-**That's it.** Three files. Compare this to frameworks that require:
-- Separate workflow files
-- Decorator configuration
-- Complex initialization
-- Multiple abstraction layers
 
 ## Example Output
 
 ```
-🚀 Starting Hacker News Monitor
-
-📡 Monitoring keywords: AI, Rust
+🤖 Hacker News Monitor Started
+📡 Monitoring keywords: distributed systems, durable execution
 ⏰ Scan interval: 60 minutes
 🎯 Relevance threshold: 7/10
 
-🔍 Scanning HN for: "AI"
+🔍 Scanning HN for: "distributed systems"
 📚 Found 30 stories
 📊 12 new stories to analyze
 
-🎯 Found 2 interesting stories about "AI":
+🎯 Found 2 interesting stories about "distributed systems":
 
-📰 New AI Model Achieves Human-Level Performance on Complex Tasks
+📰 Building Reliable Distributed Systems at Scale
    Relevance: 9/10
-   Researchers have developed a novel architecture that combines
-   transformer models with symbolic reasoning...
+   A deep dive into how Stripe handles distributed coordination...
    🔗 https://news.ycombinator.com/item?id=39847819
-   📎 https://arxiv.org/abs/2024.00123
+   📎 https://stripe.com/blog/...
 
-📰 The Hidden Costs of Running AI in Production
-   Relevance: 8/10
-   A detailed breakdown of the infrastructure and operational costs
-   for serving LLMs at scale...
-   🔗 https://news.ycombinator.com/item?id=39847820
-
-✅ Notified via Slack
 ✅ Scan complete (4523ms)
-```
-
-## Configuration Examples
-
-### Monitor AI and Web Development
-```bash
-export HN_KEYWORDS="AI,React,TypeScript,WebAssembly"
-npm start
-```
-
-### High-frequency, lower threshold
-```bash
-export SCAN_INTERVAL_MS=900000     # 15 minutes
-export RELEVANCE_THRESHOLD=6       # Lower threshold
-npm start
-```
-
-### One-time research scan
-```bash
-export HN_KEYWORDS="Rust async,Rust performance"
-npm run once
-```
-
-## Comparison with DBOS
-
-| Feature | Resonate | DBOS |
-|---------|----------|------|
-| **Files** | 3 | 6 |
-| **Core LOC** | ~200 | ~500 |
-| **Decorators** | ❌ | ✅ (adds complexity) |
-| **Generator functions** | ✅ | ❌ |
-| **Durability** | ✅ | ✅ |
-| **Scheduling** | ✅ Built-in | ⚠️ Manual |
-| **Learning curve** | Lower | Higher |
-| **Boilerplate** | Minimal | Significant |
-
-## Production Deployment
-
-### Using Docker
-
-```dockerfile
-FROM node:18-alpine
-WORKDIR /app
-COPY package*.json ./
-RUN npm ci --production
-COPY . .
-RUN npm run build
-CMD ["node", "dist/index.js"]
-```
-
-### Environment Variables
-
-Set these in your production environment:
-- `OPENAI_API_KEY`
-- `DATABASE_URL` (e.g., Railway, Neon, or AWS RDS)
-- `SLACK_WEBHOOK` (optional)
-- `HN_KEYWORDS`
-
-### Monitoring
-
-The agent logs all activity to stdout. Pipe to your logging service:
-
-```bash
-npm start | tee -a agent.log
-```
-
-### Scaling
-
-- **Vertical**: Increase `HN_KEYWORDS` to monitor more topics
-- **Horizontal**: Run multiple instances with different keyword sets
-- **Rate limiting**: Adjust `SCAN_INTERVAL_MS` to control API usage
-
-## Troubleshooting
-
-### Database connection fails
-
-```bash
-# Make sure PostgreSQL is running
-pg_isready
-
-# Create the database if it doesn't exist
-createdb hackernews_agent
-
-# Test connection
-psql hackernews_agent -c "SELECT NOW();"
-```
-
-### OpenAI API errors
-
-- Check your API key is valid
-- Verify you have credits/quota
-- Check rate limits if scanning many stories
-
-### No interesting stories found
-
-- Lower `RELEVANCE_THRESHOLD` (try 5 or 6)
-- Adjust keywords to be more specific
-- Try different time of day (HN content varies)
-
-## Development
-
-```bash
-# Run in development mode (with auto-reload)
-npm run dev
-
-# Build
-npm run build
-
-# Clean build artifacts
-npm run clean
 ```
 
 ## License
 
 MIT
-
-## Credits
-
-Built with:
-- [Resonate](https://www.resonatehq.io/) - Durable execution framework
-- [OpenAI](https://openai.com/) - GPT-4 for content analysis
-- [Hacker News Algolia API](https://hn.algolia.com/api) - Search interface
