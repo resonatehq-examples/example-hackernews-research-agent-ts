@@ -21,9 +21,9 @@ import type { HNStory, StoryAnalysis, ScanResult, AgentConfig } from './types';
 // ============================================================================
 
 export function* initDatabase(ctx: Context, pool: Pool): Generator {
-  yield ctx.run(async () => {
+  yield* ctx.run(async () => {
     const client = await pool.connect();
-    
+
     try {
       // Create table for tracking processed stories
       await client.query(`
@@ -36,10 +36,10 @@ export function* initDatabase(ctx: Context, pool: Pool): Generator {
           was_interesting BOOLEAN
         )
       `);
-      
+
       // Create index for faster lookups
       await client.query(`
-        CREATE INDEX IF NOT EXISTS idx_processed_at 
+        CREATE INDEX IF NOT EXISTS idx_processed_at
         ON processed_stories(processed_at DESC)
       `);
     } finally {
@@ -53,7 +53,7 @@ function* hasProcessedStory(
   pool: Pool, 
   storyId: string
 ): Generator {
-  return yield ctx.run(async () => {
+  return yield* ctx.run(async () => {
     const result = await pool.query(
       'SELECT 1 FROM processed_stories WHERE story_id = $1',
       [storyId]
@@ -67,9 +67,9 @@ function* markStoryProcessed(
   pool: Pool,
   analysis: StoryAnalysis
 ): Generator {
-  yield ctx.run(async () => {
+  yield* ctx.run(async () => {
     await pool.query(
-      `INSERT INTO processed_stories 
+      `INSERT INTO processed_stories
        (story_id, title, url, relevance_score, was_interesting)
        VALUES ($1, $2, $3, $4, $5)
        ON CONFLICT (story_id) DO NOTHING`,
@@ -93,7 +93,7 @@ function* searchHackerNews(
   keyword: string,
   maxResults: number = 30
 ): Generator {
-  return yield ctx.run(async () => {
+  return yield* ctx.run(async () => {
     const url = `https://hn.algolia.com/api/v1/search?${new URLSearchParams({
       query: keyword,
       hitsPerPage: maxResults.toString(),
@@ -123,7 +123,7 @@ function* analyzeStory(
   story: HNStory,
   keyword: string
 ): Generator {
-  return yield ctx.run(async () => {
+  return yield* ctx.run(async () => {
     const prompt = `Analyze this Hacker News story for relevance to "${keyword}":
 
 Title: ${story.title}
@@ -189,7 +189,7 @@ function* notifyFindings(
   keyword: string,
   slackWebhook?: string
 ): Generator {
-  yield ctx.run(async () => {
+  yield* ctx.run(async () => {
     if (findings.length === 0) {
       console.log(`📭 No interesting findings for "${keyword}"`);
       return;
@@ -327,6 +327,6 @@ export function* monitorHackerNews(
     console.log(`✅ Scan complete (${scanDuration}ms)\n`);
     
     // Sleep until next scan
-    yield ctx.sleep(config.scanIntervalMs);
+    yield* ctx.sleep(config.scanIntervalMs);
   }
 }
