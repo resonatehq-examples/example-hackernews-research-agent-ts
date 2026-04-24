@@ -23,7 +23,7 @@
     "monitoring"
   ],
   "author": "",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "dependencies": {
     "@resonatehq/sdk": "^0.10.0",
     "dotenv": "^17.2.4",
