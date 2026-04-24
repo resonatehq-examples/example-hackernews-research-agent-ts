@@ -25,7 +25,7 @@
   "author": "",
   "license": "MIT",
   "dependencies": {
-    "@resonatehq/sdk": "^0.9.6",
+    "@resonatehq/sdk": "^0.10.0",
     "dotenv": "^17.2.4",
     "openai": "^4.67.1"
   },

@@ -25,7 +25,7 @@ function* searchHackerNews(
   keyword: string,
   maxResults: number = 30
 ): Generator {
-  return yield ctx.run(async () => {
+  return yield* ctx.run(async () => {
     const url = `https://hn.algolia.com/api/v1/search?${new URLSearchParams({
       query: keyword,
       hitsPerPage: maxResults.toString(),
@@ -50,7 +50,7 @@ function* analyzeStory(
   story: HNStory,
   keyword: string
 ): Generator {
-  return yield ctx.run(async () => {
+  return yield* ctx.run(async () => {
     const prompt = `Analyze this Hacker News story for relevance to "${keyword}":
 
 Title: ${story.title}
@@ -113,7 +113,7 @@ function* notifyFindings(
   keyword: string,
   slackWebhook?: string
 ): Generator {
-  yield ctx.run(async () => {
+  yield* ctx.run(async () => {
     if (findings.length === 0) {
       console.log(`📭 No interesting findings for "${keyword}"`);
       return;
@@ -237,6 +237,6 @@ export function* monitorHackerNews(
     const elapsed = Date.now() - scanStart;
     console.log(`✅ Round complete (${elapsed}ms)\n`);
 
-    yield ctx.sleep(config.scanIntervalMs);
+    yield* ctx.sleep(config.scanIntervalMs);
   }
 }
