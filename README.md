@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./assets/banner.png" alt="Hacker News Research Agent — Resonate example" />
+</p>
+
 # Hacker News Research Agent (TypeScript + Resonate)
 
 A durable Hacker News monitoring agent built with [Resonate](https://resonatehq.io) and TypeScript. Continuously scans for content matching your keywords, uses an LLM to rank relevance, and survives restarts mid-scan without re-doing work.
