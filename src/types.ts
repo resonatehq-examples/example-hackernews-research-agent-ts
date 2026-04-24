@@ -1,7 +1,3 @@
-/**
- * Type definitions for Hacker News Research Agent
- */
-
 export interface HNStory {
   objectID: string;
   title: string;
@@ -10,18 +6,6 @@ export interface HNStory {
   num_comments: number;
   author: string;
   created_at: string;
-}
-
-export interface HNComment {
-  objectID: string;
-  comment_text: string;
-  author: string;
-  created_at: string;
-  story_id: string;
-}
-
-export interface SearchResult {
-  hits: HNStory[] | HNComment[];
 }
 
 export interface StoryAnalysis {
@@ -36,17 +20,14 @@ export interface StoryAnalysis {
 }
 
 export interface ScanResult {
-  timestamp: Date;
   keyword: string;
   storiesFound: number;
-  newStoriesAnalyzed: number;
-  interestingFindings: StoryAnalysis[];
+  newlyAnalyzed: StoryAnalysis[];
 }
 
 export interface AgentConfig {
   keywords: string[];
-  openaiApiKey: string;
   slackWebhook?: string;
-  scanIntervalMs: number; // How often to scan (default: 1 hour)
-  relevanceThreshold: number; // Minimum score to notify (default: 7)
+  scanIntervalMs: number;
+  relevanceThreshold: number;
 }

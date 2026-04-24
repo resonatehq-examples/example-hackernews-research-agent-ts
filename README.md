@@ -1,29 +1,31 @@
 # Hacker News Research Agent (TypeScript + Resonate)
 
-A durable Hacker News monitoring agent built with [Resonate](https://resonatehq.io) and TypeScript. Continuously scans for content matching your keywords, uses AI to evaluate relevance, and never processes the same story twice — even across restarts.
+A durable Hacker News monitoring agent built with [Resonate](https://resonatehq.io) and TypeScript. Continuously scans for content matching your keywords, uses an LLM to rank relevance, and survives restarts mid-scan without re-doing work.
 
 ## The distributed systems problem this solves
 
-Scanning an external API, calling an AI model for each result, and writing to a database are all steps that can fail independently. In a naive implementation, a crash mid-scan means you lose track of where you were: you might re-analyze stories, skip stories, or send duplicate notifications.
+Scanning an external API, calling an LLM for each result, and posting notifications are all steps that can fail independently. In a naive implementation, a crash mid-scan means you lose track of where you were: stories get re-analyzed, notifications fire twice, or results drop on the floor.
 
-Resonate turns the entire scan into a **durable workflow**. Every step is checkpointed — the HN fetch, each deduplication check, each AI analysis, each database write. If the process crashes, it resumes from the last successful checkpoint rather than starting over.
+Resonate turns the entire scan into a **durable workflow**. Every step is checkpointed — the HN fetch, each LLM call, the notification. If the process crashes, it resumes from the last successful checkpoint.
+
+Deduplication across scan rounds works through Resonate's replay mechanism. When the monitor loop recovers, each completed `scanKeyword` call returns its cached result, so the `seenIds` set rebuilds itself deterministically. The promise store IS the state store — no external database.
 
 ## Features
 
 - **Durable execution** — survives crashes and restarts, resumes mid-scan
-- **Deduplication** — stories are tracked in PostgreSQL; never analyzed twice
-- **Durable sleep** — the interval between scans is a checkpoint, not a `setTimeout`; a restart during a sleep period resumes the sleep rather than triggering an immediate scan
-- **AI-powered analysis** — GPT-4o-mini evaluates relevance and summarizes findings
-- **Multi-keyword support** — monitor multiple topics in a single agent
-- **Slack notifications** — optional webhook for interesting findings
+- **Deduplication via replay** — stories analyzed in prior rounds are skipped, state rebuilt from the promise store
+- **Durable sleep** — the interval between rounds is a checkpoint; a restart during sleep resumes the sleep rather than triggering an immediate scan
+- **LLM-powered analysis** — `gpt-4o-mini` ranks relevance and summarizes findings
+- **Multi-keyword support** — monitor several topics in a single worker
+- **Optional Slack notifications** — webhook fires when interesting stories appear
+- **No external database** — Resonate's promise store holds all state
 
 ## Quick Start
 
 ### 1. Prerequisites
 
 - Node.js 18+
-- PostgreSQL running locally or remotely
-- Resonate Server running locally (`resonate serve`)
+- [Resonate Server](https://github.com/resonatehq/resonate) running locally
 - OpenAI API key
 
 ### 2. Install
@@ -32,52 +34,43 @@ Resonate turns the entire scan into a **durable workflow**. Every step is checkp
 npm install
 ```
 
-### 3. Setup Database
-
-```bash
-createdb hackernews_agent
-```
-
-### 4. Configure
+### 3. Configure
 
 ```bash
 cp .env.example .env
-# Edit .env with your settings
+# edit .env with your settings
 ```
 
 **Required:**
 - `OPENAI_API_KEY` — your OpenAI API key
-- `DATABASE_URL` — PostgreSQL connection string
 
 **Optional:**
 - `HN_KEYWORDS` — comma-separated topics to monitor (default: `AI`)
 - `SLACK_WEBHOOK` — Slack incoming webhook URL
-- `SCAN_INTERVAL_MS` — milliseconds between scan rounds (default: `3600000`)
-- `RELEVANCE_THRESHOLD` — minimum AI score (1–10) to count as interesting (default: `7`)
+- `SCAN_INTERVAL_MS` — ms between scan rounds (default: `3600000` = 1 hour)
+- `RELEVANCE_THRESHOLD` — minimum LLM score (1–10) to count as interesting (default: `7`)
 
-### 5. Start Resonate Server
+### 4. Start the Resonate server
 
 ```bash
-resonate serve
+resonate dev
 ```
 
-### 6. Run the agent worker
+### 5. Run the agent worker
 
 ```bash
 npm run worker
 ```
 
-The worker registers its functions with Resonate and waits for invocations.
+### 6. Invoke
 
-### 7. Invoke a scan
-
-In a separate terminal, trigger a one-time scan:
+In a separate terminal, run a one-time scan:
 
 ```bash
 resonate invoke scan-1 --func scanKeyword --arg "distributed systems"
 ```
 
-Or start the continuous monitoring loop:
+Or start the continuous monitor loop:
 
 ```bash
 resonate invoke monitor-1 --func monitorHackerNews
@@ -86,47 +79,52 @@ resonate invoke monitor-1 --func monitorHackerNews
 ## How It Works
 
 ```
-monitorHackerNews()        ← durable loop, sleeps between rounds
-  └─ scanKeyword()         ← one durable scan per keyword
-       ├─ searchHackerNews()      ← fetch stories from HN Algolia API  (checkpoint)
-       ├─ hasProcessedStory() × N ← dedup check per story              (checkpoint)
-       ├─ analyzeStory() × N      ← AI relevance scoring               (checkpoint)
-       ├─ markStoryProcessed() × N← write to PostgreSQL                (checkpoint)
-       └─ notifyFindings()        ← console + optional Slack           (checkpoint)
+monitorHackerNews()           ← owns seenIds, sleeps durably between rounds
+  └─ scanKeyword() × keywords
+       ├─ searchHackerNews()  ← fetch from HN Algolia API       (checkpoint)
+       ├─ analyzeStory() × N  ← LLM relevance scoring per story (checkpoint)
+       └─ notifyFindings()    ← console + optional Slack        (checkpoint)
 ```
 
-Each arrow is a `yield ctx.run()` call — a durable checkpoint. The workflow can be interrupted at any point and will resume from the last completed step.
+Each `yield* ctx.run(...)` is a durable checkpoint. On crash-recovery, Resonate replays the generator and returns cached results for completed steps — so `seenIds` rebuilds in the same order it was built before the crash.
+
+`scanKeyword` is also safe to invoke on its own: it accepts an optional `seenIds: string[]` (defaults to `[]`), so passing just the keyword via the CLI works. `monitorHackerNews` calls it with `Array.from(seenIds)` under the hood.
+
+### Registering dependencies
+
+The OpenAI client and config live in the ephemeral world. They're injected into durable functions via Resonate dependencies:
+
+```ts
+resonate.setDependency('openai', openai);
+resonate.setDependency('config', config);
+```
+
+Inside a generator, fetch them with `ctx.getDependency<OpenAI>('openai')`. This keeps the durable functions free of unserializable closures and makes them portable across workers.
 
 ## Code Structure
 
 ```
 src/
-├── index.ts    # Entry point, configuration, function registration
-├── agent.ts    # All workflow and step function logic
-└── types.ts    # Type definitions
+├── index.ts    # entry point: config, dependency injection, registration
+├── agent.ts    # durable workflow + step functions
+└── types.ts    # shared types
 ```
 
 ## Example Output
 
 ```
 🤖 Hacker News Monitor Started
-📡 Monitoring keywords: distributed systems, durable execution
+📡 Keywords: distributed systems, durable execution
 ⏰ Scan interval: 60 minutes
 🎯 Relevance threshold: 7/10
 
-🔍 Scanning HN for: "distributed systems"
-📚 Found 30 stories
-📊 12 new stories to analyze
+🎯 Found 3 interesting stories about "distributed systems":
 
-🎯 Found 2 interesting stories about "distributed systems":
-
-📰 Building Reliable Distributed Systems at Scale
-   Relevance: 9/10
-   A deep dive into how Stripe handles distributed coordination...
-   🔗 https://news.ycombinator.com/item?id=39847819
-   📎 https://stripe.com/blog/...
-
-✅ Scan complete (4523ms)
+  📰 Jepsen: Distributed Systems Safety Analysis
+     Relevance: 9/10
+     The Jepsen project focuses on the safety analysis of distributed systems...
+     🔗 https://news.ycombinator.com/item?id=10423604
+     📎 http://jepsen.io/
 ```
 
 ## License
