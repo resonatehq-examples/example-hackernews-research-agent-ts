@@ -75,17 +75,17 @@ async function main() {
   // Register durable functions
   resonate.register(
     'initDatabase',
-    (ctx: Context) => initDatabase(ctx, pool)
+    function* (ctx: Context) { return yield* initDatabase(ctx, pool); }
   );
-  
+
   resonate.register(
     'scanKeyword',
-    (ctx: Context, keyword: string) => scanKeyword(ctx, pool, openai, config, keyword)
+    function* (ctx: Context, keyword: string) { return yield* scanKeyword(ctx, pool, openai, config, keyword); }
   );
-  
+
   resonate.register(
     'monitorHackerNews',
-    (ctx: Context) => monitorHackerNews(ctx, pool, openai, config)
+    function* (ctx: Context) { return yield* monitorHackerNews(ctx, pool, openai, config); }
   );
   
   console.log('\n🤖 Hacker News Agent Worker Started');
