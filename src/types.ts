@@ -19,9 +19,14 @@ export interface StoryAnalysis {
   isInteresting: boolean;
 }
 
+export interface ScanResult {
+  keyword: string;
+  storiesFound: number;
+  newlyAnalyzed: StoryAnalysis[];
+}
+
 export interface AgentConfig {
   keywords: string[];
-  openaiApiKey: string;
   slackWebhook?: string;
   scanIntervalMs: number;
   relevanceThreshold: number;

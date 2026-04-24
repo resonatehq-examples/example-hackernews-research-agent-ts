@@ -1,20 +1,18 @@
 /**
  * Hacker News Research Agent using Resonate
  *
- * Monitors Hacker News for content matching your keywords. Uses AI to evaluate
- * relevance and runs continuously — surviving restarts without losing progress.
+ * Monitors Hacker News for content matching your keywords. Uses an LLM to
+ * rank relevance and runs continuously — surviving restarts without losing
+ * progress.
  *
- * Resonate checkpoints every step of each scan. If the process crashes mid-scan,
- * it resumes from the last successful checkpoint. The seenIds set is rebuilt
- * correctly on replay: Resonate re-runs the generator but returns cached results
- * for completed steps, so the set accumulates in the same order as before.
- *
- * No external database required.
+ * Every step is a durable checkpoint. On crash, Resonate re-runs the generator
+ * but returns cached results for completed steps, so accumulated state rebuilds
+ * in the same order. The promise store IS the state store — no external DB.
  */
 
 import type { Context } from '@resonatehq/sdk';
 import OpenAI from 'openai';
-import type { HNStory, StoryAnalysis, AgentConfig } from './types';
+import type { HNStory, StoryAnalysis, ScanResult, AgentConfig } from './types';
 
 // ============================================================================
 // Hacker News API
@@ -24,7 +22,7 @@ function* searchHackerNews(
   ctx: Context,
   keyword: string,
   maxResults: number = 30
-): Generator {
+): Generator<any, HNStory[], any> {
   return yield* ctx.run(async () => {
     const url = `https://hn.algolia.com/api/v1/search?${new URLSearchParams({
       query: keyword,
@@ -41,16 +39,17 @@ function* searchHackerNews(
 }
 
 // ============================================================================
-// AI Analysis
+// LLM Analysis
 // ============================================================================
 
 function* analyzeStory(
   ctx: Context,
-  openai: OpenAI,
   story: HNStory,
   keyword: string
-): Generator {
+): Generator<any, StoryAnalysis, any> {
   return yield* ctx.run(async () => {
+    const openai = ctx.getDependency<OpenAI>('openai')!;
+
     const prompt = `Analyze this Hacker News story for relevance to "${keyword}":
 
 Title: ${story.title}
@@ -58,7 +57,7 @@ URL: ${story.url || 'No URL'}
 Points: ${story.points}
 Comments: ${story.num_comments}
 
-Rate the relevance (1-10) and determine if it's interesting enough to notify someone.
+Rate the relevance (1-10) and decide if it is interesting enough to notify someone.
 A story is interesting if it:
 - Provides actionable insights or news
 - Discusses significant developments or trends
@@ -95,10 +94,10 @@ Respond with JSON:
       title: story.title,
       url: story.url || '',
       hnUrl: `https://news.ycombinator.com/item?id=${story.objectID}`,
-      relevanceScore: analysis.relevanceScore || 5,
+      relevanceScore: analysis.relevanceScore ?? 5,
       summary: analysis.summary || '',
       keyPoints: analysis.keyPoints || [],
-      isInteresting: analysis.isInteresting || false,
+      isInteresting: analysis.isInteresting ?? false,
     } as StoryAnalysis;
   });
 }
@@ -112,7 +111,7 @@ function* notifyFindings(
   findings: StoryAnalysis[],
   keyword: string,
   slackWebhook?: string
-): Generator {
+): Generator<any, void, any> {
   yield* ctx.run(async () => {
     if (findings.length === 0) {
       console.log(`📭 No interesting findings for "${keyword}"`);
@@ -162,59 +161,59 @@ function* notifyFindings(
 /**
  * One durable scan for a single keyword.
  *
- * Fetches stories, skips any already in seenIds, analyzes the rest with AI,
- * and returns the IDs of newly processed stories so the caller can track them.
+ * Fetches stories, analyzes any not already in `seenIds` with the LLM, and
+ * returns the full analysis set. `seenIds` is a plain string array so this
+ * function is RPC-invokable — callers without prior state pass `[]` (or omit
+ * the arg via the CLI).
  *
- * Each step is a checkpoint — a crash mid-scan resumes from where it left off.
+ * Each internal `yield* ctx.run()` is a checkpoint: a crash mid-scan resumes
+ * from the last completed step.
  */
 export function* scanKeyword(
   ctx: Context,
-  openai: OpenAI,
-  config: AgentConfig,
   keyword: string,
-  seenIds: Set<string>
-): Generator {
-  console.log(`🔍 Scanning HN for: "${keyword}"`);
+  seenIds: string[] = []
+): Generator<any, ScanResult, any> {
+  const config = ctx.getDependency<AgentConfig>('config')!;
 
-  const stories = (yield* searchHackerNews(ctx, keyword)) as HNStory[];
-  const newStories = stories.filter(s => !seenIds.has(s.objectID));
+  const stories = yield* searchHackerNews(ctx, keyword);
+  const seen = new Set(seenIds);
+  const newStories = stories.filter(s => !seen.has(s.objectID));
 
-  console.log(`📚 ${stories.length} stories found, ${newStories.length} new`);
-
-  const interesting: StoryAnalysis[] = [];
-  const newlySeenIds: string[] = [];
-
+  const newlyAnalyzed: StoryAnalysis[] = [];
   for (const story of newStories) {
-    const analysis = (yield* analyzeStory(ctx, openai, story, keyword)) as StoryAnalysis;
-    newlySeenIds.push(story.objectID);
-
-    if (analysis.isInteresting && analysis.relevanceScore >= config.relevanceThreshold) {
-      interesting.push(analysis);
-    }
+    const analysis = yield* analyzeStory(ctx, story, keyword);
+    newlyAnalyzed.push(analysis);
   }
+
+  const interesting = newlyAnalyzed.filter(
+    a => a.isInteresting && a.relevanceScore >= config.relevanceThreshold
+  );
 
   yield* notifyFindings(ctx, interesting, keyword, config.slackWebhook);
 
-  console.log(`   Analyzed: ${newStories.length}  Interesting: ${interesting.length}\n`);
-
-  return newlySeenIds;
+  return {
+    keyword,
+    storiesFound: stories.length,
+    newlyAnalyzed,
+  };
 }
 
 /**
  * Continuous monitoring loop.
  *
- * Owns the seenIds set. On crash-recovery, Resonate replays the generator
- * and returns cached results for completed steps, so seenIds is rebuilt
- * correctly — no external state store needed.
+ * Owns the `seenIds` set. On crash-recovery Resonate replays this generator
+ * and returns cached results for completed `scanKeyword` calls, so `seenIds`
+ * rebuilds deterministically — the promise store IS the state store.
  *
- * Sleeps durably between rounds: a restart during a sleep resumes the sleep
- * rather than triggering an immediate redundant scan.
+ * `yield* ctx.sleep(...)` between rounds is a durable timer: a restart during
+ * sleep resumes the sleep rather than triggering an immediate redundant scan.
  */
 export function* monitorHackerNews(
-  ctx: Context,
-  openai: OpenAI,
-  config: AgentConfig
-): Generator {
+  ctx: Context
+): Generator<any, void, any> {
+  const config = ctx.getDependency<AgentConfig>('config')!;
+
   console.log('🤖 Hacker News Monitor Started');
   console.log(`📡 Keywords: ${config.keywords.join(', ')}`);
   console.log(`⏰ Scan interval: ${config.scanIntervalMs / 1000 / 60} minutes`);
@@ -223,19 +222,14 @@ export function* monitorHackerNews(
   const seenIds = new Set<string>();
 
   while (true) {
-    const scanStart = Date.now();
-
     for (const keyword of config.keywords) {
       try {
-        const newlySeenIds = (yield* scanKeyword(ctx, openai, config, keyword, seenIds)) as string[];
-        for (const id of newlySeenIds) seenIds.add(id);
+        const result = yield* scanKeyword(ctx, keyword, Array.from(seenIds));
+        for (const a of result.newlyAnalyzed) seenIds.add(a.storyId);
       } catch (error) {
         console.error(`❌ Error scanning "${keyword}":`, error);
       }
     }
-
-    const elapsed = Date.now() - scanStart;
-    console.log(`✅ Round complete (${elapsed}ms)\n`);
 
     yield* ctx.sleep(config.scanIntervalMs);
   }
