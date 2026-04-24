@@ -17,12 +17,11 @@ Deduplication across scan rounds works through Resonate's replay mechanism. When
 ## Features
 
 - **Durable execution** — survives crashes and restarts, resumes mid-scan
-- **Deduplication via replay** — stories analyzed in prior rounds are skipped, state rebuilt from the promise store
+- **Deduplication via replay** — stories analyzed in prior rounds are skipped automatically
 - **Durable sleep** — the interval between rounds is a checkpoint; a restart during sleep resumes the sleep rather than triggering an immediate scan
 - **LLM-powered analysis** — `gpt-4o-mini` ranks relevance and summarizes findings
 - **Multi-keyword support** — monitor several topics in a single worker
 - **Optional Slack notifications** — webhook fires when interesting stories appear
-- **No external database** — Resonate's promise store holds all state
 
 ## Quick Start
 
@@ -93,6 +92,12 @@ monitorHackerNews()           ← owns seenIds, sleeps durably between rounds
 Each `yield* ctx.run(...)` is a durable checkpoint. On crash-recovery, Resonate replays the generator and returns cached results for completed steps — so `seenIds` rebuilds in the same order it was built before the crash.
 
 `scanKeyword` is also safe to invoke on its own: it accepts an optional `seenIds: string[]` (defaults to `[]`), so passing just the keyword via the CLI works. `monitorHackerNews` calls it with `Array.from(seenIds)` under the hood.
+
+### Limits
+
+The `seenIds` set lives in worker memory and grows unbounded — every story ID from every prior round is retained. Replay cost on restart grows with it, since Resonate walks the durable log to rebuild state. That's fine for demos and modest workloads; long-running production monitors would want to bound the window (drop IDs older than N rounds) or snapshot state externally.
+
+Slack delivery is at-least-once — `notifyFindings` wraps the webhook POST in a single `ctx.run`, so duplicate notifications are possible on retry.
 
 ### Registering dependencies
 
